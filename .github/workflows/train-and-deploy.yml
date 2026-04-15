@@ -1,0 +1,108 @@
+name: Train, Convert, Build and Deploy
+
+on:
+  workflow_dispatch:
+    inputs:
+      dataset:
+        description: 'Optional path to features CSV in repository (e.g. data/features.csv). If empty, synthetic data will be generated.'
+        required: false
+        default: ''
+      epochs:
+        description: 'Number of training epochs'
+        required: false
+        default: '30'
+
+jobs:
+  train_build_push:
+    name: Train -> Convert -> Build -> Push
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v4
+        with:
+          python-version: '3.11'
+
+      - name: Upgrade pip
+        run: python -m pip install --upgrade pip
+
+      - name: Install Python requirements
+        run: pip install --no-cache-dir -r ml/requirements.txt
+
+      - name: Prepare dataset (use provided CSV or generate synthetic)
+        run: |
+          if [ -n "${{ github.event.inputs.dataset }}" ]; then
+            echo "Using provided dataset: ${{ github.event.inputs.dataset }}"
+            echo "DATA_CSV=${{ github.event.inputs.dataset }}" >> $GITHUB_ENV
+          else
+            echo "No dataset provided — generating synthetic features"
+            python ml/scripts/generate_synthetic_features.py --samples 1000 --feature-count 15 --output data/features_synthetic.csv
+            echo "DATA_CSV=data/features_synthetic.csv" >> $GITHUB_ENV
+          fi
+
+      - name: Train and convert to TFLite
+        run: python ml/scripts/train_model.py --data-csv "$DATA_CSV" --output-dir ml/models --epochs ${{ github.event.inputs.epochs }} --convert-tflite
+
+      - name: Copy models into server folder for container build
+        run: |
+          mkdir -p ml/server/models
+          cp -r ml/models/* ml/server/models/ || true
+
+      - name: Login to Docker Hub
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' }}
+        uses: docker/login-action@v2
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: Build and push to Docker Hub
+        if: ${{ secrets.DOCKERHUB_USERNAME != '' }}
+        uses: docker/build-push-action@v4
+        with:
+          context: ml/server
+          file: ml/server/Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/deception-infer:latest
+
+      - name: Authenticate to GCP
+        if: ${{ secrets.GCP_SA_KEY != '' }}
+        uses: google-github-actions/setup-gcloud@v1
+        with:
+          service_account_key: ${{ secrets.GCP_SA_KEY }}
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Configure Docker for GCR
+        if: ${{ secrets.GCP_SA_KEY != '' }}
+        run: |
+          gcloud auth configure-docker --quiet
+
+      - name: Build and push to GCR
+        if: ${{ secrets.GCP_SA_KEY != '' }}
+        uses: docker/build-push-action@v4
+        with:
+          context: ml/server
+          file: ml/server/Dockerfile
+          push: true
+          tags: gcr.io/${{ secrets.GCP_PROJECT_ID }}/deception-infer:latest
+
+  deploy_cloud_run:
+    name: Deploy to Cloud Run
+    needs: train_build_push
+    runs-on: ubuntu-latest
+    if: ${{ secrets.GCP_SA_KEY != '' && secrets.CLOUD_RUN_SERVICE_NAME != '' }}
+    steps:
+      - name: Authenticate to GCP
+        uses: google-github-actions/setup-gcloud@v1
+        with:
+          service_account_key: ${{ secrets.GCP_SA_KEY }}
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+
+      - name: Deploy service to Cloud Run
+        run: |
+          gcloud run deploy ${{ secrets.CLOUD_RUN_SERVICE_NAME }} \
+            --image gcr.io/${{ secrets.GCP_PROJECT_ID }}/deception-infer:latest \
+            --region ${{ secrets.GCP_REGION }} \
+            --platform managed \
+            --allow-unauthenticated

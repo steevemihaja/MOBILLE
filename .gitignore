@@ -1,0 +1,22 @@
+﻿# Fichiers Gradle
+.gradle/
+.gradle-home/
+build/
+*/build/
+.cxx/
+*.iml
+.idea/
+local.properties
+.DS_Store
+Thumbs.db
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Fichiers générés
+*.log
+*.lock
+*.hprof
